@@ -156,24 +156,30 @@ jobs:
       - name: Download package sources
         run: make download -j"$(nproc)"
 
-      - name: Preflight - build agh-local alone
-        # 纯数据包，但踩过坑：没有源码的包若不显式定义空的 Build/Compile，
-        # package.mk 的默认实现会跑 `make -C <空目录> all` 并失败，
-        # 而它排在依赖树末尾，要等到第 2 小时才炸。这里先单独编一次（V=s 拿到
-        # 真实报错），工具链与 adguardhome 的成果会被主构建复用，时间不浪费。
+      - name: Preflight - host tools, then agh-local
+        # 目的：agh-local 排在依赖树末尾，一个小错也要等 2 小时才暴露。
+        # 但必须先 `make tools/install`：直接跑 `make package/X/compile` 时
+        # private-key.pem 和 hostpkg 的 configure 会抢在 host 工具安装完之前执行，
+        # 报 `staging_dir/host/bin/sed: No such file or directory`（Error 127），
+        # 那和 agh-local 毫无关系。上一版预检就是这样误报的。
+        # 这里做的工具链/adguardhome 工作主构建会复用，不额外耗时。
         if: ${{ github.event_name == 'push' || inputs.with_agh }}
         run: |
           set -o pipefail
-          # 不能写成 `make ... | tee log | tail -25`：并行构建时失败信息会被
-          # 后续成功的任务输出挤出窗口，上一轮就是这样把报错 tail 掉了。
-          if ! make package/agh-local/compile V=s -j"$(nproc)" > agh-preflight.log 2>&1; then
-            echo "::error::agh-local preflight failed"
+          fail() {
+            echo "::error::$1 failed"
             echo "===== error lines ====="
-            grep -nE '(\*\*\*|Error [0-9]|error:|ERROR|No rule|failed to build|No such file|cannot)' agh-preflight.log | tail -n 40 || true
+            grep -nE '(\*\*\*|Error [0-9]|error:|ERROR|No rule|failed to build|No such file)' "$2" | tail -n 40 || true
             echo "===== last 60 lines ====="
-            tail -n 60 agh-preflight.log
+            tail -n 60 "$2"
+            cp "$2" agh-preflight.log 2>/dev/null || true
             exit 1
-          fi
+          }
+          make tools/install -j"$(nproc)" > preflight-tools.log 2>&1 \
+            || fail "host tools install" preflight-tools.log
+          make package/agh-local/compile V=s -j"$(nproc)" > preflight-agh.log 2>&1 \
+            || fail "agh-local compile" preflight-agh.log
+          cat preflight-tools.log preflight-agh.log > agh-preflight.log
           echo "agh-local preflight OK"
           grep -E 'time: package/agh-local' agh-preflight.log | tail -1 || true
 
@@ -228,6 +234,13 @@ jobs:
       - name: Tail of build log
         if: failure()
         run: |
+          echo "===== failing package: context ====="
+          # V=0 下真正的原因就在 "failed to build" 之前，这里把它连上下文一起捞出来
+          grep -nE 'failed to build|No rule|Error 127|missing dependencies' build.log 2>/dev/null \
+            | tail -n 5 | cut -d: -f1 | while read -r n; do
+                echo "----- around line $n -----"
+                sed -n "$((n > 15 ? n - 15 : 1)),$((n + 5))p" build.log
+              done || echo "(no match)"
           echo "===== last 200 lines ====="
           tail -n 200 build.log 2>/dev/null || echo "(no build.log)"
           echo "===== errors ====="
