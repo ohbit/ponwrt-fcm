@@ -66,6 +66,8 @@ DHCP 不受影响。预置配置是 `/etc/adguardhome/adguardhome.yaml`，由 Ad
   应答，所以 AGH 无论怎么改 DNS 都不影响应用识别（详见仓库外的 DPI 评估记录）。
 - 编译代价：Go 工具链 + AGH 本体约多 20–30 分钟；固件多约 40MB（NAND 256MB，够）。
   不需要就在触发时把 `with_agh` 取消勾选，配置会退回纯 dnsmasq。
+- 资源占用（512MB 机型）：二进制约 25–35MB，常驻内存（RSS）80–150MB；开查询日志会到 200MB+。
+  预置配置已把 `querylog.file_enabled` 关掉（只留内存），避免长期写 NAND。
 
 ## 刷机前置（务必）
 
@@ -80,28 +82,6 @@ dd if=/dev/ubi0_<id> of=/tmp/ri.bin   bs=256k
 ```
 
 再 `scp` 出来存档。
-
-## AdGuard Home（开关 `with_agh`，默认开）
-
-`package/agh-local/` 是一个纯数据包（`PKGARCH:=all`，不编译任何东西），依赖 `+adguardhome +dnsmasq`：
-
-- `/etc/adguardhome/adguardhome.yaml` — 预置配置（schema_version 35，`dns.port: 53`）
-- `/etc/uci-defaults/90-agh-dns-port` — 首次启动把 dnsmasq 让到 **5354**，并置 `adguardhome.config.enabled=1`
-
-DNS 链路：
-
-```
-客户端 --:53--> AdGuard Home（过滤 + 缓存）--:5354--> dnsmasq（DHCP 与 .lan/PTR）--> PPPoE/PON 上游
-```
-
-`local_ptr_upstreams` 也指向 `127.0.0.1:5354`，所以内网反解仍由 dnsmasq 负责，不会被 AGH 的私有网段拦截规则吞掉。
-
-**首次使用**：yaml 里 `users: []`，AGH 启动后在 `http://<网关IP>:3000` 弹设置向导，自己创建管理员账号。
-在此之前 53 端口不提供解析（此时 dnsmasq 在 5354，可直接用 `dig @网关 -p 5354` 验证链路）。
-
-`adguardhome` 包版本是 feeds 里的 **1.0.0**（源码编译，Go 工具链，CI 多 20~30 分钟）；要更新版本只能换包或手动替换二进制。
-
-体积与内存（512MB RAM 机型）：二进制约 25–35MB，RSS 80–150MB；开查询日志会到 200MB+。家庭场景下建议查询日志限 24h 或关闭——日志写在 NAND 上。
 
 ## 已知取舍
 

@@ -11,9 +11,12 @@ http:
     enabled: false
   address: 0.0.0.0:3000
   session_ttl: 30d
-# 留空：首次启动由 AdGuard Home 自己在 :3000 弹出设置向导创建管理员账号。
-# 预置写死 bcrypt hash 的话，用户拿不到密码反而进不去面板。
-users: []
+# 默认管理员 admin / AdGuard123（bcrypt 由 AdGuardHome v1.0.0 自己生成）。
+# 必须预置：users 为空时 AGH 停在 :3000 安装向导、不监听 53，而 dnsmasq 已让出 53，
+# 结果刷完机全网络 DNS 直接断。密码随仓库公开，登录后请立刻改。
+users:
+  - name: admin
+    password: $2a$10$.wsN.IqRNi0YAGZopM7H6uBwlG3WXxMFvFjpGSCPBOJtIbIxGJUVG
 auth_attempts: 5
 block_auth_min: 15
 http_proxy: ""
