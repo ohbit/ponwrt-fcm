@@ -164,7 +164,18 @@ jobs:
         if: ${{ github.event_name == 'push' || inputs.with_agh }}
         run: |
           set -o pipefail
-          make package/agh-local/compile V=s -j"$(nproc)" 2>&1 | tee agh-preflight.log | tail -n 25
+          # 不能写成 `make ... | tee log | tail -25`：并行构建时失败信息会被
+          # 后续成功的任务输出挤出窗口，上一轮就是这样把报错 tail 掉了。
+          if ! make package/agh-local/compile V=s -j"$(nproc)" > agh-preflight.log 2>&1; then
+            echo "::error::agh-local preflight failed"
+            echo "===== error lines ====="
+            grep -nE '(\*\*\*|Error [0-9]|error:|ERROR|No rule|failed to build|No such file|cannot)' agh-preflight.log | tail -n 40 || true
+            echo "===== last 60 lines ====="
+            tail -n 60 agh-preflight.log
+            exit 1
+          fi
+          echo "agh-local preflight OK"
+          grep -E 'time: package/agh-local' agh-preflight.log | tail -1 || true
 
       - name: Build firmware
         run: |
@@ -236,7 +247,9 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: build-log-${{ github.run_number }}
-          path: build.log
+          path: |
+            build.log
+            agh-preflight.log
           if-no-files-found: warn
           retention-days: 7
 
