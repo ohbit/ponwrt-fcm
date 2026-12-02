@@ -13,6 +13,10 @@ on:
           - nokia_xg-040g-mf-ubi
           - nokia_xg-040g-mf
           - both
+      with_agh:
+        description: 'Include AdGuard Home (owns :53, dnsmasq moved to :5354)'
+        type: boolean
+        default: true
       make_release:
         description: 'Publish a GitHub release with the images'
         type: boolean
@@ -25,6 +29,7 @@ on:
       - 'configs/**'
       - 'target/linux/airoha/**'
       - 'package/fcm/**'
+      - 'package/agh-local/**'
 
 permissions:
   contents: write
@@ -108,6 +113,8 @@ jobs:
       - name: Prepare .config
         env:
           DEVICE: ${{ inputs.device || 'nokia_xg-040g-mf-ubi' }}
+          # workflow_dispatch 下按开关走；push 触发时默认带 AGH
+          WITH_AGH: ${{ (github.event_name == 'push' || inputs.with_agh) && '1' || '0' }}
         run: |
           ./scripts/kconfig.pl + configs/an7583.config configs/release.config > .config
           if [ "$DEVICE" != "both" ]; then
@@ -116,6 +123,14 @@ jobs:
               sed -i "s|^CONFIG_TARGET_DEVICE_airoha_an7583_DEVICE_${d}=y|# CONFIG_TARGET_DEVICE_airoha_an7583_DEVICE_${d} is not set|" .config
             done
             echo "CONFIG_TARGET_DEVICE_airoha_an7583_DEVICE_${DEVICE}=y" >> .config
+          fi
+          if [ "$WITH_AGH" = "1" ]; then
+            echo "=== AdGuard Home enabled ==="
+            # agh-local 带预置 yaml 并把 dnsmasq 让到 5354，DEPENDS 会拉入 adguardhome
+            echo "CONFIG_PACKAGE_adguardhome=y" >> .config
+            echo "CONFIG_PACKAGE_agh-local=y" >> .config
+          else
+            echo "=== AdGuard Home disabled ==="
           fi
           make defconfig
           echo "=== selected devices ==="
@@ -129,6 +144,14 @@ jobs:
             grep -qE "^CONFIG_PACKAGE_${p}=[ym]" .config \
               || { echo "::error::PON package $p not selected - image would be a plain router"; exit 1; }
           done
+          if [ "$WITH_AGH" = "1" ]; then
+            echo "=== AdGuard Home in .config ==="
+            grep -E '^CONFIG_PACKAGE_(adguardhome|agh-local)=' .config || true
+            for p in adguardhome agh-local; do
+              grep -qE "^CONFIG_PACKAGE_${p}=[ym]" .config \
+                || { echo "::error::$p not selected although with_agh is on"; exit 1; }
+            done
+          fi
 
       - name: Download package sources
         run: make download -j"$(nproc)"
@@ -137,6 +160,32 @@ jobs:
         run: |
           # V=0 让上传的 run log 可读，完整输出仍落到 build.log 作为 artifact
           make -j"$(nproc)" 2>&1 | tee build.log
+
+      - name: Verify AdGuard Home in image
+        if: ${{ success() && (github.event_name == 'push' || inputs.with_agh) }}
+        run: |
+          set -e
+          img=$(ls bin/targets/airoha/an7583/*squashfs-sysupgrade.itb 2>/dev/null | head -1)
+          [ -n "$img" ] || { echo "::error::sysupgrade image not found"; exit 1; }
+          echo "image: $img"
+          # itb 是 FIT 容器，squashfs 以 'hsqs' magic 起头，直接按偏移切出来
+          python3 - "$img" <<'PY'
+          import sys
+          d = open(sys.argv[1], 'rb').read()
+          i = d.find(b'hsqs')
+          assert i > 0, 'squashfs magic not found in image'
+          open('/tmp/root.sqfs', 'wb').write(d[i:])
+          print('squashfs offset', i, 'bytes', len(d) - i)
+          PY
+          unsquashfs -l /tmp/root.sqfs > /tmp/rootfs.txt
+          for f in usr/bin/AdGuardHome etc/adguardhome/adguardhome.yaml \
+                   etc/init.d/adguardhome etc/uci-defaults/90-agh-dns-port \
+                   etc/capabilities/adguardhome.json; do
+            grep -q "$f" /tmp/rootfs.txt \
+              || { echo "::error::$f missing from image - AGH would not run"; exit 1; }
+          done
+          echo "=== AGH present, image size ==="
+          ls -lh "$img"
 
       - name: Collect artifacts
         if: always()

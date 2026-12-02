@@ -1,0 +1,24 @@
+#!/bin/sh
+#
+# 首次启动：让 AdGuard Home 接管 53，dnsmasq 退到 5354。
+#
+# 链路：客户端 -> AGH :53（拦截+缓存） -> dnsmasq :5354（DHCP 与 .lan 解析） -> 公网
+# 这样 .lan / PTR 仍由 dnsmasq 负责，公网域名经 AGH 过滤。
+#
+# 注意 dnsmasq 是 DHCP 服务，端口只影响 DNS 监听，不影响 DHCP。
+
+[ -x /usr/bin/AdGuardHome ] || exit 0
+
+if uci -q get dhcp.@dnsmasq[0] >/dev/null 2>&1; then
+	uci -q set dhcp.@dnsmasq[0].port='5354'
+	uci -q commit dhcp
+	# dnsmasq 若已在跑仍占着 53，AGH 会 bind 失败并反复 respawn
+	if /etc/init.d/dnsmasq running 2>/dev/null; then
+		/etc/init.d/dnsmasq restart
+	fi
+fi
+
+uci -q set adguardhome.config.enabled='1'
+uci -q commit adguardhome
+
+exit 0
