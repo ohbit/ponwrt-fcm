@@ -1,0 +1,206 @@
+name: Build Nokia XG-040G-MF
+
+# 只编 airoha/an7583 上的 Nokia XG-040G-MF（AN7583 + EN7572 + xpon 栈），
+# 产出 recovery.itb / sysupgrade.itb / bl31-uboot.fip。
+on:
+  workflow_dispatch:
+    inputs:
+      device:
+        description: 'Target device variant'
+        type: choice
+        default: nokia_xg-040g-mf-ubi
+        options:
+          - nokia_xg-040g-mf-ubi
+          - nokia_xg-040g-mf
+          - both
+      make_release:
+        description: 'Publish a GitHub release with the images'
+        type: boolean
+        default: false
+  push:
+    branches:
+      - ponwrt26.10
+    paths:
+      - '.github/workflows/build-xg040g-mf.yml'
+      - 'configs/**'
+      - 'target/linux/airoha/**'
+      - 'package/fcm/**'
+
+permissions:
+  contents: write
+
+concurrency:
+  group: build-xg040g-mf-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: Build an7583 ${{ inputs.device || 'nokia_xg-040g-mf-ubi' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 350
+
+    steps:
+      - name: Free disk space
+        run: |
+          df -h /
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc \
+                      /usr/local/share/boost /opt/hostedtoolcache/CodeQL \
+                      /usr/local/lib/node_modules /opt/az /usr/lib/firefox
+          sudo apt-get -qq clean
+          sudo rm -rf /var/lib/apt/lists/*
+          # runner 自带的 swapfile 占 4G，编译机内存 16G 用不上
+          sudo swapoff -a || true
+          sudo rm -f /swapfile || true
+          sudo rm -rf /usr/share/swift || true
+          echo "=== after cleanup ==="
+          df -h /
+
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Install build dependencies
+        env:
+          DEBIAN_FRONTEND: noninteractive
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends \
+            asciidoc autoconf automake autopoint binutils bison build-essential \
+            bzip2 ccache clang cmake cpio curl device-tree-compiler flex gawk \
+            gettext git g++-multilib gcc-multilib gperf help2man intltool \
+            libelf-dev libglib2.0-dev libgmp3-dev libltdl-dev libmpc-dev \
+            libmpfr-dev libncurses-dev libpython3-dev libreadline-dev libssl-dev \
+            libtool libyaml-dev lld llvm ninja-build p7zip-full patch pkgconf \
+            python3 python3-docutils python3-pip python3-ply python3-pyelftools \
+            qemu-utils re2c rsync scons squashfs-tools subversion swig texinfo \
+            uglifyjs unzip wget xmlto xxd zlib1g-dev zstd
+
+      - name: Restore download cache
+        uses: actions/cache@v4
+        with:
+          path: dl
+          key: dl-an7583-${{ hashFiles('feeds.conf.default', 'configs/*.config') }}
+          restore-keys: |
+            dl-an7583-
+
+      - name: Update and install feeds
+        run: |
+          ./scripts/feeds update -a
+          ./scripts/feeds install -a
+
+      - name: Verify feeds index
+        run: |
+          # feeds update 内部会跑一次 make 生成 index；若前置依赖缺失，这一步会静默产出空
+          # index，之后 install/defconfig 全都"成功"但包里没有 PON 栈 —— 必须硬校验。
+          rc=0
+          for f in pon_drivers pon_userspace fanchmwrt packages luci; do
+            if [ ! -s "feeds/$f.index" ]; then
+              echo "::error::feeds/$f.index is empty - feed index pass failed"
+              rc=1
+            fi
+          done
+          for p in pon_drivers/airoha-xpon pon_userspace/airoha-ponctl; do
+            [ -e "package/feeds/$p" ] || { echo "::error::package/feeds/$p missing"; rc=1; }
+          done
+          exit $rc
+
+      - name: Prepare .config
+        env:
+          DEVICE: ${{ inputs.device || 'nokia_xg-040g-mf-ubi' }}
+        run: |
+          ./scripts/kconfig.pl + configs/an7583.config configs/release.config > .config
+          if [ "$DEVICE" != "both" ]; then
+            # 只保留目标变体，省一半 rootfs 构建时间与磁盘
+            for d in nokia_xg-040g-mf nokia_xg-040g-mf-ubi; do
+              sed -i "s|^CONFIG_TARGET_DEVICE_airoha_an7583_DEVICE_${d}=y|# CONFIG_TARGET_DEVICE_airoha_an7583_DEVICE_${d} is not set|" .config
+            done
+            echo "CONFIG_TARGET_DEVICE_airoha_an7583_DEVICE_${DEVICE}=y" >> .config
+          fi
+          make defconfig
+          echo "=== selected devices ==="
+          grep -E '^CONFIG_TARGET_DEVICE_airoha_an7583_DEVICE_.*=y' .config
+          echo "=== PON stack ==="
+          grep -E '^CONFIG_PACKAGE_(kmod-airoha-xpon|kmod-airoha-en7572|airoha-ponctl|airoha-pond|luci-app-pon)=' .config || true
+          grep -qE '^CONFIG_TARGET_DEVICE_airoha_an7583_DEVICE_nokia_xg-040g-mf(-ubi)?=y' .config \
+            || { echo "::error::no XG-040G-MF device selected"; exit 1; }
+          # 光口能起来的前提：xpon 驱动 + ponctl + pond 必须真的进镜像
+          for p in kmod-airoha-xpon airoha-ponctl airoha-pond; do
+            grep -qE "^CONFIG_PACKAGE_${p}=[ym]" .config \
+              || { echo "::error::PON package $p not selected - image would be a plain router"; exit 1; }
+          done
+
+      - name: Download package sources
+        run: make download -j"$(nproc)"
+
+      - name: Build firmware
+        run: |
+          # V=0 让上传的 run log 可读，完整输出仍落到 build.log 作为 artifact
+          make -j"$(nproc)" 2>&1 | tee build.log
+
+      - name: Collect artifacts
+        if: always()
+        run: |
+          mkdir -p out
+          if [ -d bin/targets/airoha/an7583 ]; then
+            cp -v bin/targets/airoha/an7583/*xg-040g-mf* out/ 2>/dev/null || true
+            cp -v bin/targets/airoha/an7583/profiles.json out/ 2>/dev/null || true
+            cp -v bin/targets/airoha/an7583/config.buildinfo out/ 2>/dev/null || true
+            # 兼容 ubi 命名
+            cp -v bin/targets/airoha/an7583/*nokia*xg-040g* out/ 2>/dev/null || true
+          fi
+          ( cd out && ls -l && sha256sum * > sha256sums 2>/dev/null || true )
+          echo "=== free space ==="; df -h / | tail -1
+
+      - name: Tail of build log
+        if: failure()
+        run: |
+          echo "===== last 200 lines ====="
+          tail -n 200 build.log 2>/dev/null || echo "(no build.log)"
+          echo "===== errors ====="
+          grep -nE '(\*\*\*|Error [0-9]|error:|ERROR:)' build.log 2>/dev/null | tail -n 60 || true
+
+      - name: Upload firmware
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: xg040g-mf-${{ inputs.device || 'ubi' }}-${{ github.run_number }}
+          path: out/
+          if-no-files-found: warn
+          retention-days: 30
+
+      - name: Upload build log
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-log-${{ github.run_number }}
+          path: build.log
+          if-no-files-found: warn
+          retention-days: 7
+
+  release:
+    name: Publish release
+    needs: build
+    if: inputs.make_release
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - name: Download artifacts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: xg040g-mf-*
+          path: release
+          merge-multiple: true
+
+      - name: Create release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tag="xg040g-mf-$(date +%Y%m%d-%H%M)"
+          gh release create "$tag" release/* \
+            --repo "$GITHUB_REPOSITORY" \
+            --target "$GITHUB_SHA" \
+            --title "Nokia XG-040G-MF $tag" \
+            --generate-notes \
+            --prerelease
