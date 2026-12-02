@@ -156,9 +156,22 @@ jobs:
       - name: Download package sources
         run: make download -j"$(nproc)"
 
+      - name: Preflight - build agh-local alone
+        # 纯数据包，但踩过坑：没有源码的包若不显式定义空的 Build/Compile，
+        # package.mk 的默认实现会跑 `make -C <空目录> all` 并失败，
+        # 而它排在依赖树末尾，要等到第 2 小时才炸。这里先单独编一次（V=s 拿到
+        # 真实报错），工具链与 adguardhome 的成果会被主构建复用，时间不浪费。
+        if: ${{ github.event_name == 'push' || inputs.with_agh }}
+        run: |
+          set -o pipefail
+          make package/agh-local/compile V=s -j"$(nproc)" 2>&1 | tee agh-preflight.log | tail -n 25
+
       - name: Build firmware
         run: |
-          # V=0 让上传的 run log 可读，完整输出仍落到 build.log 作为 artifact
+          # V=0 让上传的 run log 可读，完整输出仍落到 build.log 作为 artifact。
+          # 必须 pipefail：否则 tee 的 0 会掩盖 make 的失败，出现"构建步骤绿、
+          # 产物目录空"这种假成功（已踩过一次）。
+          set -o pipefail
           make -j"$(nproc)" 2>&1 | tee build.log
 
       - name: Verify AdGuard Home in image

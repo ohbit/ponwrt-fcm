@@ -16,9 +16,21 @@ include $(INCLUDE_DIR)/package.mk
 define Package/agh-local
   SECTION:=net
   CATEGORY:=Network
+  MAINTAINER:=ohbit
   TITLE:=AdGuard Home presets (DNS on 53, dnsmasq moved to 5354)
   DEPENDS:=+adguardhome +dnsmasq
   PKGARCH:=all
+endef
+
+# 本包没有源码。package.mk 里 Build/Compile 默认是
+#   make -C $(PKG_BUILD_DIR) all
+# 而 PKG_BUILD_DIR 是个空目录，会以
+#   "No rule to make target 'all'" (exit 2)
+# 直接让整个 world 构建失败。必须显式覆盖成空（同 gre/vti/vxlan 等纯数据包）。
+define Build/Configure
+endef
+
+define Build/Compile
 endef
 
 define Package/agh-local/description
