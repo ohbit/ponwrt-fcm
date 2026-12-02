@@ -156,32 +156,26 @@ jobs:
       - name: Download package sources
         run: make download -j"$(nproc)"
 
-      - name: Preflight - host tools, then agh-local
-        # 目的：agh-local 排在依赖树末尾，一个小错也要等 2 小时才暴露。
-        # 但必须先 `make tools/install`：直接跑 `make package/X/compile` 时
-        # private-key.pem 和 hostpkg 的 configure 会抢在 host 工具安装完之前执行，
-        # 报 `staging_dir/host/bin/sed: No such file or directory`（Error 127），
-        # 那和 agh-local 毫无关系。上一版预检就是这样误报的。
-        # 这里做的工具链/adguardhome 工作主构建会复用，不额外耗时。
+      - name: Validate agh-local package definition
+        # 试过 `make package/agh-local/compile` 做预检，行不通：单包 target 会和
+        # toolchain/内核 .config 的生成抢跑，报出
+        #   cp: cannot stat .../toolchain-*/lib/libgcc_s.so.*      (package/libs/toolchain)
+        #   No rule to make target .../linux-6.18.55/.config        (gpio-button-hotplug)
+        # 这些和 agh-local 完全无关。所以只做不会误报的元数据校验：
+        # Makefile 能否解析、DEPENDS 能否解析到 adguardhome/dnsmasq。
         if: ${{ github.event_name == 'push' || inputs.with_agh }}
         run: |
-          set -o pipefail
-          fail() {
-            echo "::error::$1 failed"
-            echo "===== error lines ====="
-            grep -nE '(\*\*\*|Error [0-9]|error:|ERROR|No rule|failed to build|No such file)' "$2" | tail -n 40 || true
-            echo "===== last 60 lines ====="
-            tail -n 60 "$2"
-            cp "$2" agh-preflight.log 2>/dev/null || true
+          make prepare-tmpinfo > /tmp/tmpinfo.log 2>&1 || { tail -n 40 /tmp/tmpinfo.log; exit 1; }
+          if ! grep -q '^Package: agh-local$' tmp/.packageinfo; then
+            echo "::error::agh-local not found in package metadata - Makefile is broken"
             exit 1
-          }
-          make tools/install -j"$(nproc)" > preflight-tools.log 2>&1 \
-            || fail "host tools install" preflight-tools.log
-          make package/agh-local/compile V=s -j"$(nproc)" > preflight-agh.log 2>&1 \
-            || fail "agh-local compile" preflight-agh.log
-          cat preflight-tools.log preflight-agh.log > agh-preflight.log
-          echo "agh-local preflight OK"
-          grep -E 'time: package/agh-local' agh-preflight.log | tail -1 || true
+          fi
+          meta=$(awk '/^Package: agh-local$/,/^$/' tmp/.packageinfo)
+          echo "$meta"
+          for dep in adguardhome dnsmasq; do
+            echo "$meta" | grep -q "+${dep}" \
+              || { echo "::error::agh-local lost its dependency on ${dep}"; exit 1; }
+          done
 
       - name: Build firmware
         run: |
